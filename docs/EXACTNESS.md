@@ -256,7 +256,9 @@ A mismatch throws before anything is merged. The pending list overflow
 and PASS without checking anything. `GB_CHECK_BGROUPS` / `GB_STATS_BGROUPS` /
 `GB_BUCKET_GROUPS` refuse 0 for the same reason.
 
-The atomic costs ~0.7 % (PR #33). It is kept on purpose.
+`check30_a` folds its 16 subgroup counts via SLM into one global `atomic_add`
+per work-group (reduced from 16 per work-group, recovering ~0.53% of the ~0.7%
+PR #33 cost); coverage accounting is kept on purpose.
 
 ## 8. Ordering rules the fast paths depend on
 
