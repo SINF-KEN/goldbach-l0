@@ -2003,6 +2003,9 @@ inline u32 c30_orp(const u32 a, const u32 b, const u32 mask)
 // SIMD16 pinned: the compiler's own choice measured 0.275 vs 0.269 ms per
 // segment of phase A (+0.25% overall).
 #define CA_SG 16
+#if WG_SIZE != CA_SG * CA_SG
+#error "check30_a needs one lane per subgroup in its coverage reduction"
+#endif
 /// Phase A of the mod-30 checker. One work-item = 64 * A_W64 evens of one
 /// class; items_pad items per class (one class per work-group). The classes
 /// are interleaved over the groups (group g: class g % 15, block group
@@ -2026,6 +2029,7 @@ inline u32 c30_orp(const u32 a, const u32 b, const u32 mask)
 ///         host requires acct[0] + pending_count == seg_evens). The map is
 ///         unchanged.
 __attribute__((intel_reqd_sub_group_size(CA_SG)))
+__attribute__((reqd_work_group_size(WG_SIZE, 1, 1)))
 __kernel void check30_a(
         __global const u32* restrict cmap32,     // 8 class arrays of cw32 u32 words
         const u32 cw32,
@@ -2170,7 +2174,10 @@ __kernel void check30_a(
     // (clamped at 0); resolved = valid - misses
     const u32 k0s = k0 - get_sub_group_local_id() * (A_W64 * 64u);
     const u32 vtot = (cr < 15u && k0s < ec) ? min(ec - k0s, get_sub_group_size() * (A_W64 * 64u)) : 0u;
-    if (get_sub_group_local_id() == 0 && vtot > tot) atomic_add(acct, vtot - tot);
+    // Each subgroup stores its resolved count (0 for padded subgroups); pending
+    // reservations still need their own returned offsets.
+    __local u32 resolved[WG_SIZE / CA_SG];
+    if (get_sub_group_local_id() == 0) resolved[get_sub_group_id()] = vtot - tot;
     u32 base = 0;
     if (get_sub_group_local_id() == 0 && tot) base = atomic_add(pending_count, tot);
     base = sub_group_broadcast(base, 0) + off;
@@ -2185,6 +2192,13 @@ __kernel void check30_a(
                 ++base;
             }
         }
+    }
+    // All lanes reach this barrier; subgroup 0 folds the 16 slots into at most
+    // one global coverage update per work-group.
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (get_sub_group_id() == 0) {
+        const u32 sum = sub_group_reduce_add(resolved[get_sub_group_local_id()]);
+        if (get_sub_group_local_id() == 0 && sum) atomic_add(acct, sum);
     }
 }
 
@@ -3171,6 +3185,8 @@ inline u32 inv32(const u32 p)
 #define MT_CB 128                // table blocks (30030 numbers, 180 words) per mt_build group (host: MT_CB_HOST)
 #define MT_SPLIT_P 1024u         // primes below: marks split over MT_R sub-ranges (load balance)
 #define MT_R 32u
+#define MT_MID_COUNT 1024u       // next primes after the split: marks split over MT_MID_R sub-ranges
+#define MT_MID_R 8u
 /// Builds the multiplier table: bit kb 5760 + w (block kb of the table) set
 /// iff m = 30030 (k_lo + kb) + WHL_M[w] has no prime factor in
 /// primes[s_begin, s_end). Group = MT_CB blocks in SLM; the wheel tables in SLM.
@@ -3178,6 +3194,7 @@ inline u32 inv32(const u32 p)
 ///         are the wheel, 17..61 the patterns pat), ascending; every table m exceeds primes[s_end - 1];
 ///         local size 1024; tab holds nblocks * 180 words.
 /// @post   every table bit is 1 iff its m is prime.
+__attribute__((intel_reqd_sub_group_size(16)))
 __kernel void mt_build(__global u32* restrict tab, const u32 nblocks, const u32 k_lo,
                        __global const u32* restrict primes, const u32 s_begin, const u32 s_end,
                        const u32 n_small,   // primes[s_begin, s_begin + n_small) are < MT_SPLIT_P
@@ -3207,30 +3224,50 @@ __kernel void mt_build(__global u32* restrict tab, const u32 nblocks, const u32 
     barrier(CLK_LOCAL_MEM_FENCE);
     const u64 m_a = (u64)(k_lo + kb0) * 30030UL;   // even
     const u32 span = nb * 30030u;
-    const u32 ntask = n_small * MT_R + (s_end - s_begin - n_small);
-    for (u32 tk = lid; tk < ntask; tk += wg) {
+    // Split the medium prime band too so the atomic walk does not jump from
+    // ~23 to ~720 marks per task at MT_SPLIT_P, and reverse alternate rows
+    // to spread the longest walks across subgroups.
+    const u32 rest = s_end - s_begin - n_small;
+    const u32 medium = min(rest, MT_MID_COUNT);
+    const u32 cut = n_small * MT_R + medium * MT_MID_R;
+    const u32 ntask = cut + (rest - medium);
+    const u32 c1v = 0xFFFFFFFEu ^ (nblocks >> 31);
+    for (u32 row = 0u, rev = 0u; row < ntask; row += wg, rev ^= 1u) {
+        const u32 tk = row + (rev ? (wg - 1u - lid) : lid);
+        if (tk >= ntask) break;
         u32 s, ra, rb;
         if (tk < n_small * MT_R) {
             s = primes[s_begin + tk / MT_R];
             const u32 r = tk % MT_R;
-            ra = (u32)(((u64)span * r) / MT_R);
-            rb = (u32)(((u64)span * (r + 1u)) / MT_R);
+            // Adjacent half-open ranges share an endpoint; span * MT_R <= 128 * 30030 * 32 < 2^32.
+            ra = span * r / MT_R;
+            rb = span * (r + 1u) / MT_R;
+        } else if (tk < cut) {
+            const u32 d = tk - n_small * MT_R;
+            s = primes[s_begin + n_small + d / MT_MID_R];
+            const u32 r = d % MT_MID_R;
+            ra = span * r / MT_MID_R;
+            rb = span * (r + 1u) / MT_MID_R;
         } else {
-            s = primes[s_begin + n_small + (tk - n_small * MT_R)];
+            s = primes[s_begin + n_small + medium + (tk - cut)];
             ra = 0u; rb = span;
         }
         // first odd multiple m = s t >= m_a + ra, then the first with t coprime to 30030
         const u32 rm = mod_u64_u32(m_a + ra, s);
         u32 rel = ra + (rm ? s - rm : 0u);
         if (!(rel & 1u)) rel += s;                    // m_a even: rel odd <-> m odd
-        u32 rt = (u32)(((u64)(rel % 30030u) * WHL_INV[s % 30030u]) % 30030u);   // t mod 30030
-        while (lidx[rt >> 1] == WHL_MISS) { rel += 2u * s; rt += 2u; if (rt >= 30030u) rt -= 30030u; }
+        const u32 rt = (rel % 30030u) * WHL_INV[s % 30030u] % 30030u;   // t mod 30030
+        // Count of coprime odd residues below rt is the index of the first one
+        // >= rt (30029 itself is coprime to 30030, so w < WHL_N always).
+        const u32 j = rt >> 1;
+        const uint2 e = MQ_RK[j >> 5];
+        u32 w = e.y + popcount(e.x & ((1u << (j & 31u)) - 1u));
+        rel += (WHL_M[w] - rt) * s;
         if (rel >= rb) continue;
-        u32 w = lidx[rt >> 1];
         for (;;) {
             const u32 kk = rel / 30030u;
             const u32 bit = kk * 5760u + lidx[(rel - kk * 30030u) >> 1];
-            atomic_and((volatile __local u32*)&win[bit >> 5], ~(1u << (bit & 31u)));
+            atomic_and((volatile __local u32*)&win[bit >> 5], CLR_MASK_R(c1v, bit));
             const u32 st = 2u * s * lstep[w];
             if (rb - rel <= st) break;
             rel += st;
